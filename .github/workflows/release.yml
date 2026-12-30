@@ -168,7 +168,7 @@ jobs:
             echo "错误：未配置 KEYSTORE_BASE64 Secret，无法签名发布 APK。"
             exit 1
           fi
-          echo "$ENCODED_KEYSTORE" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          printf '%s' "$ENCODED_KEYSTORE" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/keystore.jks"
 
       - name: Build Release APK
         if: steps.check_version.outputs.changed == 'true'
