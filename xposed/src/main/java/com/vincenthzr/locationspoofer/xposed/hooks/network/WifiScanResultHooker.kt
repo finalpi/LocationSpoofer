@@ -41,6 +41,40 @@ internal fun LocationHooker.hookWifiEnvironment(
     hookWifiState(classLoader, isCoreSystemProcess)
 }
 
+internal val REAL_ROUTER_OUIS = listOf(
+    "60:e3:27", // TP-Link
+    "b0:95:75", // TP-Link
+    "10:41:7f", // TP-Link
+    "48:7d:2e", // Huawei
+    "e0:19:1d", // Huawei
+    "34:12:f9", // Huawei
+    "78:11:dc", // Xiaomi
+    "50:64:2b", // Xiaomi
+    "44:a8:42", // Cisco Meraki
+    "00:25:9c", // Cisco-Linksys
+    "88:25:93", // Tenda
+    "c8:3a:35", // Tenda
+    "28:d1:27", // ZTE
+    "64:13:6c", // ZTE
+    "fc:d7:33", // H3C
+    "3c:37:86", // Ruijie
+    "20:76:93", // ASUS
+    "c0:25:e9"  // Netgear
+)
+
+/** 生成确定性、单播且具备真实路由器厂商 OUI 前缀的合法 BSSID */
+internal fun generateDeterministicValidBssid(random: java.util.Random): String {
+    val oui = REAL_ROUTER_OUIS[random.nextInt(REAL_ROUTER_OUIS.size)]
+    return String.format(
+        java.util.Locale.US,
+        "%s:%02x:%02x:%02x",
+        oui,
+        random.nextInt(256),
+        random.nextInt(256),
+        random.nextInt(256)
+    )
+}
+
 internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
     val realCapabilities = listOf(
         "[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]",
@@ -96,6 +130,19 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                             fakeScanResult, "capabilities",
                             wifi.optString("capabilities", realCapabilities.random())
                         )
+                        try {
+                            val wifiSsidClass = XposedHelpers.findClassIfExists("android.net.wifi.WifiSsid", classLoader)
+                            if (wifiSsidClass != null) {
+                                val wifiSsidObj = XposedHelpers.callStaticMethod(
+                                    wifiSsidClass,
+                                    "fromBytes",
+                                    finalSsid.toByteArray(Charsets.UTF_8)
+                                )
+                                if (wifiSsidObj != null) {
+                                    try { XposedHelpers.setObjectField(fakeScanResult, "wifiSsid", wifiSsidObj) } catch (_: Throwable) {}
+                                }
+                            }
+                        } catch (_: Throwable) {}
                         // 适配 ColorOS / OxygenOS / HyperOS: 必须初始化 informationElements 和 radioChainInfos，否则 ColorOS OplusWifiScanStatistics 会报 NPE 导致 system_server 崩溃重启进入安全模式
                         try {
                             val ieClass = XposedHelpers.findClassIfExists(
@@ -155,12 +202,7 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                         for (i in 0 until 5) {
                             val fakeWifi = org.json.JSONObject()
                             fakeWifi.put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
-                            val bssid = String.format(
-                                "%02x:%02x:%02x:%02x:%02x:%02x",
-                                random.nextInt(256), random.nextInt(256), random.nextInt(256),
-                                random.nextInt(256), random.nextInt(256), random.nextInt(256)
-                            )
-                            fakeWifi.put("bssid", bssid)
+                            fakeWifi.put("bssid", generateDeterministicValidBssid(random))
                             fakeWifi.put("level", -40 - random.nextInt(50))
                             fakeWifi.put("frequency", if (random.nextBoolean()) 2412 else 5180)
                             fakeWifi.put("capabilities", "[WPA2-PSK-CCMP][ESS]")

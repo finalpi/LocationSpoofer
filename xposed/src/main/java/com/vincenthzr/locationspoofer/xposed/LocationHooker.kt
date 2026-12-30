@@ -183,10 +183,21 @@ class LocationHooker : XposedModule() {
             previous?.interrupt()
             previous
         }
+        val retryWorker = synchronized(pollingLock) {
+            val previous = systemRetryWorker
+            systemRetryWorker = null
+            previous?.interrupt()
+            previous
+        }
         worker?.join(2_000)
-        if (worker?.isAlive == true) {
+        retryWorker?.join(2_000)
+        if (worker?.isAlive == true || retryWorker?.isAlive == true) {
             retiringGeneration = false
-            startConfigWorker()
+            if (!isSystemServerProcess && !isPhoneProcessInstance && !isBluetoothProcessInstance) {
+                startConfigWorker()
+            } else {
+                startSystemServiceRetryWorker()
+            }
             return false
         }
         configReceiver?.close()
@@ -312,13 +323,14 @@ class LocationHooker : XposedModule() {
             currentClassLoader = classLoader
         }
 
-        startConfigWorker()
         val handledAsSystemProcess = if (BuildConfig.GLOBAL_SCHEME) {
             handleSystemProcessGlobal(pkg, processName, classLoader)
         } else {
             handleSystemProcessScoped(pkg, processName, classLoader)
         }
         if (handledAsSystemProcess) return
+
+        startConfigWorker()
 
         if (environmentHooksInstalled) {
             // 同一进程内 handleLoadPackage 被再次触发（例如宿主 App 内嵌的 WebView 会作为独立的
@@ -510,6 +522,7 @@ class LocationHooker : XposedModule() {
         // 各厂商在 vendor/profiles/ 下按需覆写）。基线 Hook 已在上面装完，这里是纯追加，不影响任何机型。
         VendorRegistry.logSelectionOnce()
         deploy("installExtraHooks") { VendorRegistry.installExtraHooks(this, classLoader) }
+        startSystemServiceRetryWorker()
 
         val cfg = readConfig()
         android.util.Log.e(
@@ -581,6 +594,7 @@ class LocationHooker : XposedModule() {
     @Volatile
     private var configReceiver: FrameworkConfigReceiver? = null
     @Volatile private var configWorker: Thread? = null
+    @Volatile private var systemRetryWorker: Thread? = null
     @Volatile private var isConfigWorkerStarted = false
     private val pollingLock = Any()
 
@@ -595,6 +609,7 @@ class LocationHooker : XposedModule() {
             onConfig = { snapshot ->
                 val config = normalizeConfig(snapshot.config)
                 lastConfig = config
+                updateCachedAddressFields(config)
                 HookStatus.configLoaded(snapshot.source, snapshot.publishedAt)
                 logOpenCellConfigLoaded(snapshot.source, config)
             },
@@ -602,6 +617,64 @@ class LocationHooker : XposedModule() {
                 XposedBridge.log("[Config] Framework receive failed: ${error.javaClass.simpleName}: ${error.message}")
             }
         ).also { it.start() }
+    }
+
+    private fun updateCachedAddressFields(config: JSONObject) {
+        if (!config.optBoolean("active", false)) return
+        cachedProvince = config.optString("province", "")
+        cachedCity = config.optString("city", "")
+        cachedDistrict = config.optString("district", "")
+        cachedStreet = config.optString("street", "")
+        cachedStreetNum = config.optString("streetNum", "")
+        cachedAddress = config.optString("address", "")
+        cachedCountry = config.optString("country", "")
+        cachedPoiName = config.optString("poiName", "")
+    }
+
+    /** 仅在全局方案的系统进程中运行，用于补挂冷启动延迟初始化的系统服务；全部挂上后自动退出，避免每秒空转唤醒系统进程。 */
+    private fun startSystemServiceRetryWorker() {
+        if (!BuildConfig.GLOBAL_SCHEME) return
+        val needsRetry = (isSystemServerProcess && !isWifiServiceHooked) ||
+            (isPhoneProcessInstance && !isTelephonyServiceHooked) ||
+            (isBluetoothProcessInstance && !isBluetoothServiceHooked)
+        if (!needsRetry) return
+        synchronized(pollingLock) {
+            if (systemRetryWorker != null || retiringGeneration) return
+            val worker = Thread {
+                val workerThread = Thread.currentThread()
+                while (systemRetryWorker === workerThread && !workerThread.isInterrupted && !retiringGeneration) {
+                    val stillPending = (isSystemServerProcess && !isWifiServiceHooked) ||
+                        (isPhoneProcessInstance && !isTelephonyServiceHooked) ||
+                        (isBluetoothProcessInstance && !isBluetoothServiceHooked)
+                    if (!stillPending) break
+                    try {
+                        Thread.sleep(1_000L)
+                        val cl = currentClassLoader ?: continue
+                        if (isSystemServerProcess && !isWifiServiceHooked) {
+                            try { hookSystemWifiService(cl) } catch (t: Throwable) { XposedBridge.log("[SysWifi] Poller hookSystemWifiService error: $t") }
+                        }
+                        if (isPhoneProcessInstance && !isTelephonyServiceHooked) {
+                            try { hookSystemTelephonyService(cl) } catch (t: Throwable) { XposedBridge.log("[SysCell] Poller hookSystemTelephonyService error: $t") }
+                        }
+                        if (isBluetoothProcessInstance && !isBluetoothServiceHooked) {
+                            try { hookSystemBluetoothService(cl) } catch (t: Throwable) { XposedBridge.log("[SysBle] Poller hookSystemBluetoothService error: $t") }
+                        }
+                    } catch (_: InterruptedException) {
+                        break
+                    } catch (t: Throwable) {
+                        XposedBridge.log("[SysHook] Service retry worker error: $t")
+                    }
+                }
+                synchronized(pollingLock) {
+                    if (systemRetryWorker === workerThread) systemRetryWorker = null
+                }
+            }.apply {
+                isDaemon = true
+                name = "LocationSpoofer_SysRetryWorker"
+            }
+            systemRetryWorker = worker
+            worker.start()
+        }
     }
 
     internal fun logOpenCellConfigLoaded(source: String, config: JSONObject) {
@@ -713,8 +786,11 @@ class LocationHooker : XposedModule() {
                                     // 标准 android.location.Location 按规范是 WGS-84，高德等 App 会自行转 GCJ-02；
                                     // 这里若直接给 GCJ-02 会被二次加密、偏移数百米（issue #62）
                                     val (targetLat, targetLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "WGS-84")
-                                    val pushLat = if (isStationary) targetLat else getJitteredLocation(targetLat, targetLng).first
-                                    val pushLng = if (isStationary) targetLng else getJitteredLocation(targetLat, targetLng).second
+                                    val (pushLat, pushLng) = if (isStationary) {
+                                        targetLat to targetLng
+                                    } else {
+                                        getJitteredLocation(targetLat, targetLng)
+                                    }
                                     val pushSpeed = motion.speed
                                     val pushBearing = motion.bearing
                                     val pushAccuracy = if (isStationary) 2.5f else getJitteredAccuracy()
@@ -861,8 +937,11 @@ class LocationHooker : XposedModule() {
                                         // 2. AMapLocationListener
                                         if (aCount > 0 && cl != null) {
                                             val (aMapLat, aMapLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
-                                            val aMapPushLat = if (isStationary) aMapLat else getJitteredLocation(aMapLat, aMapLng).first
-                                            val aMapPushLng = if (isStationary) aMapLng else getJitteredLocation(aMapLat, aMapLng).second
+                                            val (aMapPushLat, aMapPushLng) = if (isStationary) {
+                                                aMapLat to aMapLng
+                                            } else {
+                                                getJitteredLocation(aMapLat, aMapLng)
+                                            }
                                             val listenersToNotify = capturedAMapListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -955,8 +1034,11 @@ class LocationHooker : XposedModule() {
                                         // 3. BDLocationListener / BDAbstractLocationListener
                                         if (bCount > 0 && cl != null) {
                                             val (baiduLat, baiduLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "BD-09")
-                                            val baiduPushLat = if (isStationary) baiduLat else getJitteredLocation(baiduLat, baiduLng).first
-                                            val baiduPushLng = if (isStationary) baiduLng else getJitteredLocation(baiduLat, baiduLng).second
+                                            val (baiduPushLat, baiduPushLng) = if (isStationary) {
+                                                baiduLat to baiduLng
+                                            } else {
+                                                getJitteredLocation(baiduLat, baiduLng)
+                                            }
                                             val listenersToNotify = capturedBaiduListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -1004,8 +1086,11 @@ class LocationHooker : XposedModule() {
                                         if (tCount > 0 && cl != null) {
                                             try {
                                                 val (tencentLat, tencentLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
-                                                val tencentPushLat = if (isStationary) tencentLat else getJitteredLocation(tencentLat, tencentLng).first
-                                                val tencentPushLng = if (isStationary) tencentLng else getJitteredLocation(tencentLat, tencentLng).second
+                                                val (tencentPushLat, tencentPushLng) = if (isStationary) {
+                                                    tencentLat to tencentLng
+                                                } else {
+                                                    getJitteredLocation(tencentLat, tencentLng)
+                                                }
                                                 val tencentLocInterface = Class.forName(
                                                     "com.tencent.map.geolocation.TencentLocation",
                                                     false,

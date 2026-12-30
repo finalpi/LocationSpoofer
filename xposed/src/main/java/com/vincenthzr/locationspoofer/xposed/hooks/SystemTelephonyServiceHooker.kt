@@ -141,10 +141,22 @@ internal fun LocationHooker.hookSystemTelephonyService(classLoader: ClassLoader)
             val lng = config.optDouble("lng", 0.0)
 
             try {
-                // 开关关闭时用 -1（Android 约定的"未知/无基站信息"哨兵值）代替真实 lac/cid，
-                // 而不是放行真实基站坐标——与 mock_cell 关闭时 getAllCellInfo 返回空列表同一语义。
-                val lac = if (mockCell) ((lat * 100).toInt().coerceAtLeast(1000) % 65535) else -1
-                val cid = if (mockCell) ((lng * 1000).toInt().coerceAtLeast(10000) % 268435455) else -1
+                // 与 buildFakeCellInfoList 保持同一主小区数据源：优先读 cell_json[0]，无采集数据时走同一确定性兜底算法
+                val primaryCell = if (mockCell) firstCell(config) else null
+                val mcc = if (primaryCell != null) positiveJsonInt(primaryCell, "mcc", default = 460) else 460
+                val mnc = if (primaryCell != null) positiveJsonInt(primaryCell, "mnc", "net", default = 0) else 0
+                val mccStr = mcc.toString()
+                val mncStr = if (mnc < 10) "0$mnc" else mnc.toString()
+                val lac = when {
+                    !mockCell -> -1
+                    primaryCell != null -> cellAreaCode(primaryCell, fallbackAreaCode(lat, lng))
+                    else -> fallbackAreaCode(lat, lng)
+                }
+                val cid = when {
+                    !mockCell -> -1
+                    primaryCell != null -> cellIdentityCode(primaryCell, fallbackCellIdentity(lat, lng))
+                    else -> fallbackCellIdentity(lat, lng)
+                }
 
                 val targetMethod = method as? java.lang.reflect.Method
                 val returnType = targetMethod?.returnType
@@ -164,10 +176,10 @@ internal fun LocationHooker.hookSystemTelephonyService(classLoader: ClassLoader)
                                 ?: XposedHelpers.findClassIfExists("android.telephony.CellIdentityGsm", android.telephony.CellIdentity::class.java.classLoader)
                             if (cellIdentityGsmClass != null) {
                                 val fakeIdentity = this@hookSystemTelephonyService.constructCellIdentityByType(
-                                    "GSM", cellIdentityGsmClass, 460, "460", 0, "00", lac, cid, 0
+                                    "GSM", cellIdentityGsmClass, mcc, mccStr, mnc, mncStr, lac, cid, 0
                                 )
                                 if (fakeIdentity != null && returnType.isInstance(fakeIdentity)) {
-                                    sysLog("[SysCell] Dispatched fake CellIdentity to ${explicitPkg ?: "caller"} (lac=$lac, cid=$cid)")
+                                    sysLog("[SysCell] Dispatched fake CellIdentity to ${explicitPkg ?: "caller"} (mcc=$mcc, mnc=$mnc, lac=$lac, cid=$cid)")
                                     return@hookAllMethods fakeIdentity
                                 }
                             }
@@ -194,8 +206,8 @@ internal fun LocationHooker.hookSystemTelephonyService(classLoader: ClassLoader)
                 }
             } catch (e: Throwable) {
                 sysLog("[SysCell] build fake CellLocation failed: $e")
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
+            return@hookAllMethods chain.proceed(chain.args.toTypedArray())
         }
         sysLog("[SysCell] PhoneInterfaceManager.getCellLocation hooked")
     } catch (e: Throwable) {

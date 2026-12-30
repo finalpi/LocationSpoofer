@@ -534,19 +534,14 @@ internal fun MainViewModel.removeSavedLocation(location: SavedLocation) {
 internal fun MainViewModel.addSavedRoute(name: String) {
     val points = _uiState.value.routePoints
     if (points.size >= 2) {
-        settingsRepository.addSavedRoute(
-            com.vincenthzr.locationspoofer.data.model.SavedRoute(
-                name,
-                points
-            )
-        )
-        _uiState.update { it.copy(savedRoutes = settingsRepository.getSavedRoutes()) }
+        viewModelScope.launch {
+            locationRepository.insertSavedRoute(name, points)
+        }
     }
 }
 
 internal fun MainViewModel.removeSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute) {
-    settingsRepository.removeSavedRoute(route)
-    _uiState.update { it.copy(savedRoutes = settingsRepository.getSavedRoutes()) }
+    deleteSavedRoute(route)
 }
 
 internal fun MainViewModel.loadSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute) {

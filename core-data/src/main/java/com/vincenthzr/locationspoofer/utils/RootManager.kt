@@ -4,11 +4,14 @@ import com.vincenthzr.locationspoofer.data.model.RootSetupTestResult
 import com.vincenthzr.locationspoofer.data.model.RootSolution
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 class RootManager {
 
     companion object {
         private const val TAG = "LocationSpoofer"
+        private const val COMMAND_TIMEOUT_SECONDS = 15L
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._:]+$")
     }
 
     suspend fun checkRootAccess(solution: RootSolution = RootSolution.AUTO): Boolean =
@@ -65,7 +68,21 @@ class RootManager {
     /** Force-stops selected apps so their next launch loads the current module and configuration. */
     suspend fun forceStopApps(packages: List<String>): List<Pair<String, Boolean>> =
         withContext(Dispatchers.IO) {
-            packages.map { pkg -> pkg to (executeCommand("am force-stop $pkg") != "ERROR") }
+            val validPackages = packages.distinct().filter { PACKAGE_NAME_REGEX.matches(it) }
+            if (validPackages.isEmpty()) return@withContext emptyList()
+            // 合并为单次 su 调用批量执行，减少多次 fork su 的开销
+            val script = validPackages.joinToString("\n") { pkg ->
+                "am force-stop '$pkg' && echo 'OK:$pkg' || echo 'FAIL:$pkg'"
+            }
+            val output = executeCommand(script)
+            if (output == "ERROR") {
+                return@withContext validPackages.map { it to false }
+            }
+            val okSet = output.lineSequence()
+                .filter { it.startsWith("OK:") }
+                .map { it.removePrefix("OK:").trim() }
+                .toSet()
+            validPackages.map { pkg -> pkg to okSet.contains(pkg) }
         }
 
     suspend fun grantMockLocation(): Boolean = withContext(Dispatchers.IO) {
@@ -96,8 +113,15 @@ class RootManager {
                 process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
                     if (input != null) writer.write(input)
                 }
-                val exitCode = process.waitFor()
-                reader.join()
+                val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                if (!finished) {
+                    process.destroyForcibly()
+                    reader.join(1_000)
+                    android.util.Log.e(TAG, "Root command timed out after ${COMMAND_TIMEOUT_SECONDS}s")
+                    return "ERROR"
+                }
+                val exitCode = process.exitValue()
+                reader.join(2_000)
                 if (exitCode == 0) output.ifEmpty { "SUCCESS" }
                 else {
                     android.util.Log.e(TAG, "Root command failed ($exitCode): ${output.take(2000)}")

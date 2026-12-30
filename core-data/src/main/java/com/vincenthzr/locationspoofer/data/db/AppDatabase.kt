@@ -63,7 +63,8 @@ abstract class AppDatabase : RoomDatabase() {
                     "environment_database"
                 )
                     .addMigrations(MIGRATION_3_4, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
-                    .fallbackToDestructiveMigration()
+                    // 仅对早期缺失迁移脚本的旧版本（v1/v2/v4/v5）允许破坏性重建，防止未来升级意外清空用户采集库
+                    .fallbackToDestructiveMigrationFrom(1, 2, 4, 5)
                     .build()
                 INSTANCE = instance
                 instance

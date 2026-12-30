@@ -13,16 +13,12 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import com.vincenthzr.locationspoofer.data.state.SpoofingState
 
 class SpoofingService : Service() {
 
     private lateinit var locationManager: LocationManager
     private var wakeLock: PowerManager.WakeLock? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     companion object {
         const val ACTION_START = "ACTION_START"
@@ -32,6 +28,7 @@ class SpoofingService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "SpoofingServiceChannel"
 
+        @Volatile
         var isRunning = false
             private set
     }
@@ -55,9 +52,18 @@ class SpoofingService : Service() {
         return START_STICKY
     }
 
+    private fun shouldHoldWakeLock(): Boolean =
+        SpoofingState.isRouteMode || SpoofingState.simMode != "STILL"
+
     @SuppressLint("WakelockTimeout")
     private fun startSpoofing(lat: Double, lng: Double) {
-        acquireWakeLock()
+        // 静态定点模式下 Hook 端已持有框架远程配置，无需 24 小时持有 PARTIAL_WAKE_LOCK 消耗电量；
+        // 仅在路线/摇杆等持续运动模式下按需申请 WakeLock。
+        if (shouldHoldWakeLock()) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
 
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: Intent()
         val pendingIntent = PendingIntent.getActivity(
@@ -173,8 +179,8 @@ class SpoofingService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // 用户在多任务卡片划掉 Activity 时，如果正在模拟，继续在后台保持运行
-        if (isRunning) {
+        // 用户在多任务卡片划掉 Activity 时，仅在持续运动模拟下继续持锁保活
+        if (isRunning && shouldHoldWakeLock()) {
             acquireWakeLock()
         }
     }
@@ -183,7 +189,6 @@ class SpoofingService : Service() {
         super.onDestroy()
         isRunning = false
         releaseWakeLock()
-        serviceScope.cancel()
         cleanupLegacyTestProviders()
     }
 

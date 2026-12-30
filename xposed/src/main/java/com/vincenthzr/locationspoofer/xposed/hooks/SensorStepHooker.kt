@@ -46,9 +46,11 @@ object SensorStepHooker {
     // 真实计步器自开机以来单调递增：换会话 / 摇杆每次写配置导致 start_timestamp 变化时，
     // 把已累计的步数接续为新的起点，而不是回到初始值
     private const val INITIAL_BOOT_STEPS = 2350.0
+    private val stepLock = Any()
     @Volatile private var stepBase: Double = INITIAL_BOOT_STEPS
     @Volatile private var lastStepsFloat: Double = INITIAL_BOOT_STEPS
     @Volatile private var lastStepInitTime: Long = 0L
+    @Volatile private var lastDispatchedStepCount: Long = INITIAL_BOOT_STEPS.toLong()
 
     private val noiseRng = java.util.Random()
     @Volatile private var cachedTemplateSource: String? = null
@@ -259,11 +261,12 @@ object SensorStepHooker {
         }
     }
 
-    private fun applySyntheticVibration(values: FloatArray, config: JSONObject, speed: Double) {
-        val now = System.currentTimeMillis()
+    private fun applySyntheticVibration(values: FloatArray, config: JSONObject, speed: Double, now: Long = System.currentTimeMillis()) {
         val stepsFloat = calculateCurrentStepsFloat(config, now)
         val motionSpeed = RouteEngine.calculateCurrentPosition(config, now).speed.toDouble().takeIf { it > 0.0 } ?: speed
-        val synthetic = RouteEngine.realismSession(config).accelerometer(stepsFloat, motionSpeed, gaitTemplate(config), noiseRng)
+        val synthetic = synchronized(noiseRng) {
+            RouteEngine.realismSession(config).accelerometer(stepsFloat, motionSpeed, gaitTemplate(config), noiseRng)
+        }
         values[0] = synthetic[0]
         values[1] = synthetic[1]
         values[2] = synthetic[2]
@@ -286,7 +289,7 @@ object SensorStepHooker {
         calculateCurrentStepsFloat(config, now).toLong()
 
     /** 连续的累计步数：整数部分是步数，小数部分是当前这一步的相位，供加速度波形对齐 */
-    private fun calculateCurrentStepsFloat(config: JSONObject, now: Long): Double {
+    private fun calculateCurrentStepsFloat(config: JSONObject, now: Long): Double = synchronized(stepLock) {
         val startTime = config.optLong("start_timestamp", now)
         if (lastStepInitTime != startTime) {
             lastStepInitTime = startTime
@@ -294,7 +297,7 @@ object SensorStepHooker {
         }
 
         val speed = config.optDouble("speed_m_s", 0.0)
-        if (speed <= 0.05) return lastStepsFloat
+        if (speed <= 0.05) return@synchronized lastStepsFloat
 
         val elapsedSec = ((now - startTime).coerceAtLeast(0L)) / 1000.0
         val isAutoCadence = config.optBoolean("is_auto_cadence", true)
@@ -305,8 +308,8 @@ object SensorStepHooker {
         }
 
         val steps = stepBase + RouteEngine.realismSession(config, startTime).steps(baseCadence.toDouble(), elapsedSec)
-        lastStepsFloat = steps
-        return steps
+        lastStepsFloat = maxOf(lastStepsFloat, steps)
+        lastStepsFloat
     }
 
     /**
@@ -337,6 +340,11 @@ object SensorStepHooker {
 
         val now = System.currentTimeMillis()
         val totalSteps = calculateCurrentSteps(config, now)
+        val deltaSteps = synchronized(stepLock) {
+            val delta = (totalSteps - lastDispatchedStepCount).coerceIn(0L, 4L).toInt()
+            lastDispatchedStepCount = totalSteps
+            delta
+        }
 
         val listeners = capturedListeners.toList()
         if (listeners.isEmpty()) return
@@ -362,10 +370,13 @@ object SensorStepHooker {
                     }
                 }
                 Sensor.TYPE_STEP_DETECTOR -> {
-                    if (speed > 0.1) {
-                        val event = createSensorEvent(sensor, floatArrayOf(1.0f))
-                        if (event != null) {
-                            targetHandler.post {
+                    if (speed > 0.1 && deltaSteps > 0) {
+                        // 按真实步频在本秒窗口内均匀分发对应次数的单步脉冲，而非恒定 1Hz
+                        val stepIntervalMs = 1000L / deltaSteps
+                        for (i in 0 until deltaSteps) {
+                            val delayMs = i * stepIntervalMs
+                            targetHandler.postDelayed({
+                                val event = createSensorEvent(sensor, floatArrayOf(1.0f)) ?: return@postDelayed
                                 try {
                                     if (listener is SensorEventListener) {
                                         listener.onSensorChanged(event)
@@ -373,17 +384,20 @@ object SensorStepHooker {
                                         XposedHelpers.callMethod(listener, "onSensorChanged", event)
                                     }
                                 } catch (_: Throwable) {}
-                            }
+                            }, delayMs)
                         }
                     }
                 }
                 Sensor.TYPE_ACCELEROMETER -> {
                     if (speed > 0.1) {
-                        val rawValues = floatArrayOf(0f, 0f, 9.8f)
-                        applySyntheticVibration(rawValues, config, speed)
-                        val event = createSensorEvent(sensor, rawValues)
-                        if (event != null) {
-                            targetHandler.post {
+                        // 以 10Hz（每 100ms）推送连续步态波形样本，避免 1Hz 单点触发频域异常检测
+                        for (sampleIdx in 0 until 10) {
+                            val delayMs = sampleIdx * 100L
+                            val sampleTime = now + delayMs
+                            targetHandler.postDelayed({
+                                val rawValues = floatArrayOf(0f, 0f, 9.8f)
+                                applySyntheticVibration(rawValues, config, speed, sampleTime)
+                                val event = createSensorEvent(sensor, rawValues) ?: return@postDelayed
                                 try {
                                     if (listener is SensorEventListener) {
                                         listener.onSensorChanged(event)
@@ -391,7 +405,7 @@ object SensorStepHooker {
                                         XposedHelpers.callMethod(listener, "onSensorChanged", event)
                                     }
                                 } catch (_: Throwable) {}
-                            }
+                            }, delayMs)
                         }
                     }
                 }

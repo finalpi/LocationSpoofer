@@ -77,34 +77,57 @@ object SystemHookUtils {
         }
     }
 
+    private data class CachedUidPackages(val packages: Set<String>, val expiresAtMs: Long)
+    private const val UID_CACHE_TTL_MS = 30_000L
+    private const val UID_CACHE_MAX_SIZE = 512
+    private val uidPackagesCache = java.util.concurrent.ConcurrentHashMap<Int, CachedUidPackages>()
+
+    @Volatile
+    private var cachedTargetConfig: JSONObject? = null
+    @Volatile
+    private var cachedTargetPackages: Set<String> = emptySet()
+
     /**
-     * 通过 Binder.getCallingUid() 或传入的 overrideUid 反查系统服务调用者的已安装包名集合
+     * 通过 Binder.getCallingUid() 或传入的 overrideUid 反查系统服务调用者的已安装包名集合（带短 TTL 缓存以降低系统热路径开销）
      */
     fun resolveCallingPackages(serviceInstance: Any?, overrideUid: Int? = null): Set<String> {
         return try {
             val uid = if (overrideUid != null && overrideUid > 1000) overrideUid else Binder.getCallingUid()
             if (uid <= 1000) return emptySet() // 忽略 root (0) 和 system (1000) 核心调用
 
+            val now = System.currentTimeMillis()
+            uidPackagesCache[uid]?.let { cached ->
+                if (now < cached.expiresAtMs) return cached.packages
+            }
+
             // 优先使用 ActivityThread 的系统上下文（在 system_server 中最稳定）
+            var resolved: Set<String>? = null
             val sysCtx = getSystemContext()
             if (sysCtx != null) {
                 val pkgs = sysCtx.packageManager.getPackagesForUid(uid)
                 if (!pkgs.isNullOrEmpty()) {
-                    return pkgs.toSet()
+                    resolved = pkgs.toSet()
                 }
             }
 
             // 降级使用 serviceInstance 中的 mContext
-            if (serviceInstance != null) {
+            if (resolved == null && serviceInstance != null) {
                 val context = XposedHelpers.getObjectField(serviceInstance, "mContext") as? android.content.Context
                 if (context != null) {
                     val pkgs = context.packageManager.getPackagesForUid(uid)
                     if (!pkgs.isNullOrEmpty()) {
-                        return pkgs.toSet()
+                        resolved = pkgs.toSet()
                     }
                 }
             }
-            emptySet()
+            val result = resolved ?: emptySet()
+            if (result.isNotEmpty()) {
+                if (uidPackagesCache.size >= UID_CACHE_MAX_SIZE) {
+                    uidPackagesCache.clear()
+                }
+                uidPackagesCache[uid] = CachedUidPackages(result, now + UID_CACHE_TTL_MS)
+            }
+            result
         } catch (t: Throwable) {
             XposedBridge.log("[SysHook] resolveCallingPackages failed: $t")
             emptySet()
@@ -197,12 +220,18 @@ object SystemHookUtils {
     }
 
     /**
-     * 解析配置中的白名单目标包名列表
+     * 解析配置中的白名单目标包名列表（按不可变配置快照实例缓存，避免每次 IPC 重复遍历 JSONArray）
      */
     fun resolveTargetPackages(config: JSONObject): Set<String> {
-        return config.optJSONArray("system_hook_packages")?.let { arr ->
+        if (cachedTargetConfig === config) {
+            return cachedTargetPackages
+        }
+        val parsed = config.optJSONArray("system_hook_packages")?.let { arr ->
             (0 until arr.length()).mapNotNull { arr.optString(it, null) }.toSet()
         } ?: emptySet()
+        cachedTargetPackages = parsed
+        cachedTargetConfig = config
+        return parsed
     }
 
     /**
@@ -253,12 +282,12 @@ object SystemHookUtils {
         if (isGlobalMode) {
             if (uid >= 10000) {
                 if (cleanPkg != null && !EXEMPT_PACKAGES.contains(cleanPkg)) {
-                    XposedBridge.log("[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
+                    logMatchThrottled("global:$uid:$cleanPkg", "[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
                     return true
                 }
                 val nonExempt = callingPackages.filter { !EXEMPT_PACKAGES.contains(it.substringBefore(":")) }
                 if (nonExempt.isNotEmpty()) {
-                    XposedBridge.log("[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
+                    logMatchThrottled("global:$uid:${nonExempt.first()}", "[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
                     return true
                 }
             }
@@ -270,12 +299,12 @@ object SystemHookUtils {
         if (targetPackages.isEmpty()) return false
 
         if (cleanPkg != null && targetPackages.contains(cleanPkg)) {
-            logWhitelistMatch("clean:$uid:$cleanPkg", "[SysHook] Whitelist match: cleanPkg=$cleanPkg (explicitPkg=$explicitPackage, uid=$uid)")
+            logMatchThrottled("clean:$uid:$cleanPkg", "[SysHook] Whitelist match: cleanPkg=$cleanPkg (explicitPkg=$explicitPackage, uid=$uid)")
             return true
         }
 
         if (explicitPackage != null && targetPackages.contains(explicitPackage)) {
-            logWhitelistMatch("exp:$explicitPackage", "[SysHook] Whitelist match: explicitPkg=$explicitPackage (uid=$uid)")
+            logMatchThrottled("exp:$explicitPackage", "[SysHook] Whitelist match: explicitPkg=$explicitPackage (uid=$uid)")
             return true
         }
 
@@ -283,20 +312,21 @@ object SystemHookUtils {
             targetPackages.contains(pkg) || targetPackages.contains(pkg.substringBefore(":"))
         }
         if (matched.isNotEmpty()) {
-            logWhitelistMatch("call:${matched.first()}", "[SysHook] Whitelist match: callingPkgs=$matched (uid=$uid)")
+            logMatchThrottled("call:${matched.first()}", "[SysHook] Whitelist match: callingPkgs=$matched (uid=$uid)")
             return true
         }
 
         return false
     }
 
-    private val lastWhitelistLogTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastMatchLogTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private fun logWhitelistMatch(key: String, message: String) {
+    private fun logMatchThrottled(key: String, message: String) {
         val now = System.currentTimeMillis()
-        val last = lastWhitelistLogTimes[key] ?: 0L
-        if (now - last > 5000L) {
-            lastWhitelistLogTimes[key] = now
+        val last = lastMatchLogTimes[key] ?: 0L
+        if (now - last > 10_000L) {
+            if (lastMatchLogTimes.size >= 512) lastMatchLogTimes.clear()
+            lastMatchLogTimes[key] = now
             XposedBridge.log(message)
         }
     }
@@ -308,7 +338,8 @@ object SystemHookUtils {
         locObj: Any,
         motion: SpoofedMotion,
         altitude: Double,
-        accuracy: Float
+        accuracy: Float,
+        satelliteCount: Int = 20
     ) {
         try {
             XposedHelpers.callMethod(locObj, "setLatitude", motion.lat)
@@ -338,17 +369,19 @@ object SystemHookUtils {
                 XposedHelpers.callMethod(locObj, "setIsFromMockProvider", false)
             } catch (_: Throwable) {}
             try {
+                val satCount = satelliteCount.coerceIn(4, 32)
+                val usedInFix = (satCount - 2).coerceAtLeast(4).coerceAtMost(satCount)
                 val extras = XposedHelpers.callMethod(locObj, "getExtras") as? android.os.Bundle
                 if (extras != null) {
                     extras.remove("mockLocation")
-                    extras.putInt("satellites", 20)
-                    extras.putInt("satellites_in_view", 20)
-                    extras.putInt("satellites_used_in_fix", 18)
+                    extras.putInt("satellites", satCount)
+                    extras.putInt("satellites_in_view", satCount)
+                    extras.putInt("satellites_used_in_fix", usedInFix)
                 } else {
                     val bundle = android.os.Bundle()
-                    bundle.putInt("satellites", 20)
-                    bundle.putInt("satellites_in_view", 20)
-                    bundle.putInt("satellites_used_in_fix", 18)
+                    bundle.putInt("satellites", satCount)
+                    bundle.putInt("satellites_in_view", satCount)
+                    bundle.putInt("satellites_used_in_fix", usedInFix)
                     XposedHelpers.callMethod(locObj, "setExtras", bundle)
                 }
             } catch (_: Throwable) {}
@@ -363,12 +396,13 @@ object SystemHookUtils {
         provider: String,
         motion: SpoofedMotion,
         altitude: Double,
-        accuracy: Float
+        accuracy: Float,
+        satelliteCount: Int = 20
     ): Any? {
         return try {
             val locClass = Class.forName("android.location.Location", false, classLoader)
             val fakeLoc = locClass.getConstructor(String::class.java).newInstance(provider)
-            applyFakeLocationFields(fakeLoc, motion, altitude, accuracy)
+            applyFakeLocationFields(fakeLoc, motion, altitude, accuracy, satelliteCount)
             fakeLoc
         } catch (t: Throwable) {
             XposedBridge.log("[SysHook] buildFakeLocation failed: $t")

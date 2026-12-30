@@ -53,12 +53,12 @@ class MainViewModel(
     internal var environmentUpdateJob: Job? = null
 
     val collectionRoutes = environmentDao.observeCollectionRoutes().distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     val environmentLocations: StateFlow<List<CompleteLocation>> = environmentDao
         .observeAllCompleteLocations()
         .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     internal val _uiState = MutableStateFlow(
         AppState(

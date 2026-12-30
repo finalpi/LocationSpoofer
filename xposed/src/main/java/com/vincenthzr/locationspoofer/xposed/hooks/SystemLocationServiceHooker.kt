@@ -95,6 +95,9 @@ private val activeCallbackBinders = ConcurrentHashMap<IBinder, CallbackRegistrat
 // 存储当前活跃的目标应用 PendingIntent 映射
 private val activePendingIntents = ConcurrentHashMap<android.app.PendingIntent, String>()
 
+// 存储被屏蔽原始 GNSS 测量 / 导航电文的目标应用 Binder 映射（按实例精准拦截，避免污染全机或停用后残留）
+private val activeSuppressedGnssBinders = ConcurrentHashMap<IBinder, String>()
+
 @Volatile
 private var isHeartbeatTimerStarted = false
 
@@ -114,6 +117,9 @@ internal fun saveSystemLocationReloadState(): Array<Any> = arrayOf(
     },
     activePendingIntents.mapTo(java.util.ArrayList()) { (pendingIntent, packageName) ->
         arrayOf<Any>(pendingIntent, packageName)
+    },
+    activeSuppressedGnssBinders.mapTo(java.util.ArrayList()) { (binder, packageName) ->
+        arrayOf<Any>(binder, packageName)
     }
 )
 
@@ -124,6 +130,7 @@ internal fun clearSystemLocationReloadState() {
     activeGnssNmeaBinders.clear()
     activeCallbackBinders.clear()
     activePendingIntents.clear()
+    activeSuppressedGnssBinders.clear()
     spoofedListenerInstances.clear()
 }
 
@@ -161,6 +168,12 @@ internal fun LocationHooker.restoreSystemLocationReloadState(value: Any?) {
         runCatching { ModuleBinderDeaths.watch(binder) { activeCallbackBinders.remove(binder) } }
     }
     rows(4).forEach { row -> activePendingIntents[row[0] as android.app.PendingIntent] = row[1] as String }
+    rows(5).forEach { row ->
+        val binder = row[0] as IBinder
+        if (!binder.isBinderAlive) return@forEach
+        activeSuppressedGnssBinders[binder] = row[1] as String
+        runCatching { ModuleBinderDeaths.watch(binder) { activeSuppressedGnssBinders.remove(binder) } }
+    }
 }
 
 /** 在 args 里递归找出所有 android.location.Location（单个、List、或 LocationResult 形态）并就地改写 */
@@ -993,15 +1006,35 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
-                    if (SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config)) {
+                    val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
+                    if (SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)) {
                         val cb = chain.args.firstOrNull { arg ->
-                            arg != null && arg !is String && arg !is Int
+                            arg != null && (arg is IInterface || arg is IBinder)
                         }
                         if (cb != null) {
+                            val binder = (cb as? IInterface)?.asBinder() ?: (cb as? IBinder)
+                            if (binder != null) {
+                                activeSuppressedGnssBinders[binder] = explicitPkg ?: "target"
+                                runCatching {
+                                    ModuleBinderDeaths.watch(binder) { activeSuppressedGnssBinders.remove(binder) }
+                                }
+                            }
                             suppressCallbackMethods(cb, "onGnssMeasurementsReceived", "onGnssNavigationMessageReceived")
                         }
                     }
                 }
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
+        } catch (_: Throwable) {}
+    }
+
+    val unregisterSuppressedGnssMethods = arrayOf("unregisterGnssMeasurementsCallback", "unregisterGnssNavigationMessageCallback")
+    for (mName in unregisterSuppressedGnssMethods) {
+        try {
+            XposedHelpers.hookAllMethods(serviceClazz, mName) { chain, _ ->
+                val cb = chain.args.firstOrNull { arg -> arg != null && (arg is IInterface || arg is IBinder) }
+                val binder = (cb as? IInterface)?.asBinder() ?: (cb as? IBinder)
+                if (binder != null) activeSuppressedGnssBinders.remove(binder)
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
         } catch (_: Throwable) {}
@@ -1340,9 +1373,10 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
 
     // =========================================================================
     // 8. 逆地理编码 Geocoder 拦截 (reverseGeocode / getFromLocation)
-    // 防止系统 Geocoder（如小米 MetokGeocodeService / MetokNLP）返回真实住址
+    // 仅拦截逆地理编码（坐标 -> 地址），绝不劫持 forwardGeocode（地名搜索 -> 坐标）；
+    // 仅在配置已携带有效逆地理编码地址时拦截返回，避免写死假地址；缺失时放行由系统按已模拟坐标解析。
     // =========================================================================
-    val geocodeMethods = arrayOf("reverseGeocode", "forwardGeocode", "getFromLocation")
+    val geocodeMethods = arrayOf("reverseGeocode", "getFromLocation")
     for (mName in geocodeMethods) {
         try {
             XposedHelpers.hookAllMethods(serviceClazz, mName) { chain, _ ->
@@ -1351,23 +1385,24 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                     val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
                     val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
                     val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
-                    if (isTarget) {
-                        val motion = getCurrentSpoofedMotion("GCJ-02")
+                    val province = config.optString("province", cachedProvince)
+                    val city = config.optString("city", cachedCity)
+                    val district = config.optString("district", cachedDistrict)
+                    val street = config.optString("street", cachedStreet)
+                    val fullAddr = config.optString("address", cachedAddress)
+                        .ifEmpty { listOf(province, city, district, street).filter { it.isNotEmpty() }.joinToString("") }
+                    if (isTarget && fullAddr.isNotEmpty()) {
+                        val motion = getCurrentSpoofedMotion("WGS-84")
                         if (motion != null) {
                             try {
                                 val addressClass = XposedHelpers.findClass("android.location.Address", classLoader)
                                 val addressObj = XposedHelpers.newInstance(addressClass, java.util.Locale.getDefault())
                                 XposedHelpers.callMethod(addressObj, "setLatitude", motion.lat)
                                 XposedHelpers.callMethod(addressObj, "setLongitude", motion.lng)
-                                val province = cachedProvince.ifEmpty { "北京市" }
-                                val city = cachedCity.ifEmpty { "北京市" }
-                                val district = cachedDistrict.ifEmpty { "东城区" }
-                                val street = cachedStreet.ifEmpty { "南长街" }
-                                val fullAddr = cachedAddress.ifEmpty { "$province$city$district$street" }
-                                XposedHelpers.callMethod(addressObj, "setAdminArea", province)
-                                XposedHelpers.callMethod(addressObj, "setLocality", city)
-                                XposedHelpers.callMethod(addressObj, "setSubLocality", district)
-                                XposedHelpers.callMethod(addressObj, "setThoroughfare", street)
+                                if (province.isNotEmpty()) XposedHelpers.callMethod(addressObj, "setAdminArea", province)
+                                if (city.isNotEmpty()) XposedHelpers.callMethod(addressObj, "setLocality", city)
+                                if (district.isNotEmpty()) XposedHelpers.callMethod(addressObj, "setSubLocality", district)
+                                if (street.isNotEmpty()) XposedHelpers.callMethod(addressObj, "setThoroughfare", street)
                                 XposedHelpers.callMethod(addressObj, "setAddressLine", 0, fullAddr)
 
                                 // 1. 回调式接口 (Android 13+ IGeocodeListener)
@@ -1530,13 +1565,24 @@ private fun LocationHooker.hookGnssStatusListenerCallback(listener: Any) {
     } catch (_: Throwable) {}
 }
 
-/** 吞掉真实 GNSS 测量回调 */
-private fun suppressCallbackMethods(callback: Any, vararg methodNames: String) {
+/** 按目标 Binder 实例和模拟开关精准吞掉真实 GNSS 测量回调，且每个 Proxy 类只 Hook 一次 */
+private fun LocationHooker.suppressCallbackMethods(callback: Any, vararg methodNames: String) {
     val clazz = callback.javaClass
+    if (hookedCallbackClasses.putIfAbsent(clazz, true) != null) return
     for (mName in methodNames) {
         try {
             XposedHelpers.hookAllMethods(clazz, mName) { innerChain, _ ->
-                return@hookAllMethods null
+                val config = readConfig()
+                if (config != null && config.optBoolean("active", false)) {
+                    val binder = (innerChain.thisObject as? IInterface)?.asBinder()
+                        ?: (innerChain.thisObject as? IBinder)
+                    val isGlobal = config.optBoolean("system_hook_global_mode", false)
+                    val isTracked = binder != null && activeSuppressedGnssBinders.containsKey(binder)
+                    if (isTracked || isGlobal) {
+                        return@hookAllMethods null
+                    }
+                }
+                return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
             }
         } catch (_: Throwable) {}
     }

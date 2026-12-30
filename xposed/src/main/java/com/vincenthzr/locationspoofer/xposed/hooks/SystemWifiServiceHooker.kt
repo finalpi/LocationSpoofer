@@ -21,6 +21,7 @@ import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
+import com.vincenthzr.locationspoofer.xposed.hooks.network.generateDeterministicValidBssid
 import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
 import com.vincenthzr.locationspoofer.xposed.utils.XposedHelpers
 import org.json.JSONObject
@@ -302,7 +303,7 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     }
                 }
 
-                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个虚拟热点（仅在开关开启时兜底）
+                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个合法 OUI 虚拟热点（仅在开关开启时兜底）
                 if (mockWifi && fakeList.isEmpty()) {
                     val lat = config.optDouble("lat", 0.0)
                     val lng = config.optDouble("lng", 0.0)
@@ -311,12 +312,7 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     for (i in 0 until 5) {
                         val fakeWifi = JSONObject()
                         fakeWifi.put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
-                        val bssid = String.format(
-                            "%02x:%02x:%02x:%02x:%02x:%02x",
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256),
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256)
-                        )
-                        fakeWifi.put("bssid", bssid)
+                        fakeWifi.put("bssid", generateDeterministicValidBssid(random))
                         fakeWifi.put("level", -40 - random.nextInt(50))
                         fakeWifi.put("frequency", if (random.nextBoolean()) 2412 else 5180)
                         fakeWifi.put("capabilities", "[WPA2-PSK-CCMP][ESS]")
@@ -432,11 +428,7 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                 val lng = config.optDouble("lng", 0.0)
                 val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
                 val random = Random(seed)
-                bssidVal = String.format(
-                    "02:%02x:%02x:%02x:%02x:%02x",
-                    random.nextInt(256), random.nextInt(256),
-                    random.nextInt(256), random.nextInt(256), random.nextInt(256)
-                )
+                bssidVal = generateDeterministicValidBssid(random)
                 ssidVal = "WIFI_${random.nextInt(9000) + 1000}"
                 freqVal = if (random.nextBoolean()) 2412 else 5180
                 macAddressVal = bssidVal
@@ -539,26 +531,86 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     val scanResultClass = XposedHelpers.findClass("android.net.wifi.ScanResult", classLoader)
                     val baseTimestamp = android.os.SystemClock.elapsedRealtimeNanos()
                     val rng = Random()
-                    val lat = config.optDouble("lat", 0.0)
-                    val lng = config.optDouble("lng", 0.0)
-                    val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
-                    val random = Random(seed)
-                    for (i in 0 until 5) {
+
+                    fun addSingleScanResult(wifi: JSONObject) {
                         val fakeScanResult = XposedHelpers.newInstance(scanResultClass)
-                        XposedHelpers.setObjectField(fakeScanResult, "SSID", "WIFI_${random.nextInt(9000) + 1000}")
-                        val bssid = String.format(
-                            "%02x:%02x:%02x:%02x:%02x:%02x",
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256),
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256)
+                        val ssidVal = wifi.optString("ssid", "")
+                        val bssidVal = wifi.optString("bssid", "")
+                        val finalSsid = if (ssidVal.isEmpty() || ssidVal == "<unknown ssid>") {
+                            "WIFI_${bssidVal.takeLast(5).replace(":", "")}"
+                        } else {
+                            ssidVal
+                        }
+                        XposedHelpers.setObjectField(fakeScanResult, "SSID", finalSsid)
+                        XposedHelpers.setObjectField(fakeScanResult, "BSSID", bssidVal)
+                        XposedHelpers.setObjectField(
+                            fakeScanResult,
+                            "capabilities",
+                            wifi.optString("capabilities", realCapabilities[rng.nextInt(realCapabilities.size)])
                         )
-                        XposedHelpers.setObjectField(fakeScanResult, "BSSID", bssid)
-                        XposedHelpers.setObjectField(fakeScanResult, "capabilities", "[WPA2-PSK-CCMP][ESS]")
-                        XposedHelpers.setIntField(fakeScanResult, "level", -40 - random.nextInt(50))
-                        XposedHelpers.setIntField(fakeScanResult, "frequency", if (random.nextBoolean()) 2412 else 5180)
-                        XposedHelpers.setLongField(fakeScanResult, "timestamp", baseTimestamp - (rng.nextInt(500) * 1000L))
+                        XposedHelpers.setIntField(fakeScanResult, "level", wifi.optInt("level", -65))
+                        XposedHelpers.setIntField(fakeScanResult, "frequency", wifi.optInt("frequency", 2412))
+                        try {
+                            val wifiSsidClass = XposedHelpers.findClassIfExists("android.net.wifi.WifiSsid", classLoader)
+                            if (wifiSsidClass != null) {
+                                val wifiSsidObj = XposedHelpers.callStaticMethod(
+                                    wifiSsidClass,
+                                    "fromBytes",
+                                    finalSsid.toByteArray(Charsets.UTF_8)
+                                )
+                                if (wifiSsidObj != null) {
+                                    try { XposedHelpers.setObjectField(fakeScanResult, "wifiSsid", wifiSsidObj) } catch (_: Throwable) {}
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        try {
+                            val ieClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$InformationElement", classLoader)
+                            if (ieClass != null) {
+                                XposedHelpers.setObjectField(fakeScanResult, "informationElements", ReflectArray.newInstance(ieClass, 0))
+                            }
+                        } catch (_: Throwable) {}
+                        try {
+                            val rciClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$RadioChainInfo", classLoader)
+                            if (rciClass != null) {
+                                XposedHelpers.setObjectField(fakeScanResult, "radioChainInfos", ReflectArray.newInstance(rciClass, 0))
+                            }
+                        } catch (_: Throwable) {}
+                        // ScanResult.timestamp 单位为微秒（elapsedRealtimeNanos / 1000），与 getScanResults 对齐
+                        val offsetNanos = rng.nextInt(200_000) * 1000L
+                        XposedHelpers.setLongField(fakeScanResult, "timestamp", (baseTimestamp - offsetNanos) / 1000)
                         fakeList.add(fakeScanResult)
                     }
-                    logWifi("[SysWifi] WifiScanningServiceImpl.getSingleScanResults intercepted for ${explicitPkg ?: "caller"}")
+
+                    val wifiObj = config.optJSONObject("wifi_json")
+                    if (wifiObj != null) {
+                        val isConnected = wifiObj.optBoolean("isConnected", false)
+                        val connectedWifi = if (isConnected) wifiObj.optJSONObject("connectedWifi") else null
+                        if (connectedWifi != null) addSingleScanResult(connectedWifi)
+                        val nearbyArray = wifiObj.optJSONArray("nearbyWifi")
+                        if (nearbyArray != null) {
+                            for (i in 0 until nearbyArray.length()) {
+                                addSingleScanResult(nearbyArray.getJSONObject(i))
+                            }
+                        }
+                    }
+
+                    if (fakeList.isEmpty()) {
+                        val lat = config.optDouble("lat", 0.0)
+                        val lng = config.optDouble("lng", 0.0)
+                        val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                        val random = Random(seed)
+                        for (i in 0 until 5) {
+                            val fakeWifi = JSONObject().apply {
+                                put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
+                                put("bssid", generateDeterministicValidBssid(random))
+                                put("level", -40 - random.nextInt(50))
+                                put("frequency", if (random.nextBoolean()) 2412 else 5180)
+                                put("capabilities", "[WPA2-PSK-CCMP][ESS]")
+                            }
+                            addSingleScanResult(fakeWifi)
+                        }
+                    }
+                    logWifi("[SysWifi] WifiScanningServiceImpl.getSingleScanResults intercepted (${fakeList.size} items) for ${explicitPkg ?: "caller"}")
                     return@hookAllMethods fakeList
                 }
             }
@@ -642,12 +694,13 @@ internal fun LocationHooker.installConnectivityHooks(connClazz: Class<*>, classL
                 // 里"是否展示一份完整的假 Wi-Fi 环境"。这里永远执行，避免真实 BSSID 通过
                 // NetworkCapabilities 泄露给目标应用，与已伪造的 GPS 坐标产生矛盾触发风控。
 
-                try {
+                val sanitized = try {
                     sanitizeNetworkCapabilities(currentResult, config, classLoader, explicitPkg)
                 } catch (e: Throwable) {
                     logWifi("[SysWifi] sanitizeNetworkCapabilities failed: $e")
+                    currentResult
                 }
-                return@hookAllMethods currentResult
+                return@hookAllMethods sanitized
             }
             logWifi("[SysWifi] ConnectivityService.$methodName hooked on ${connClazz.name}")
         } catch (e: Throwable) {
@@ -661,14 +714,20 @@ private fun LocationHooker.sanitizeNetworkCapabilities(
     config: JSONObject,
     classLoader: ClassLoader,
     explicitPkg: String?
-) {
+): Any {
     if (resultObj is Array<*>) {
-        for (item in resultObj) {
-            if (item != null) sanitizeSingleNetworkCapabilities(item, config, classLoader, explicitPkg)
+        @Suppress("UNCHECKED_CAST")
+        val copyArr = ReflectArray.newInstance(resultObj.javaClass.componentType!!, resultObj.size)
+        for (i in resultObj.indices) {
+            val item = resultObj[i]
+            val sanitizedItem = if (item != null) {
+                sanitizeSingleNetworkCapabilities(item, config, classLoader, explicitPkg)
+            } else null
+            ReflectArray.set(copyArr, i, sanitizedItem)
         }
-    } else {
-        sanitizeSingleNetworkCapabilities(resultObj, config, classLoader, explicitPkg)
+        return copyArr
     }
+    return sanitizeSingleNetworkCapabilities(resultObj, config, classLoader, explicitPkg)
 }
 
 private fun LocationHooker.sanitizeSingleNetworkCapabilities(
@@ -676,20 +735,21 @@ private fun LocationHooker.sanitizeSingleNetworkCapabilities(
     config: JSONObject,
     classLoader: ClassLoader,
     explicitPkg: String?
-) {
+): Any {
     val transportInfo = try {
         XposedHelpers.getObjectField(nc, "mTransportInfo")
     } catch (_: Throwable) {
         try { XposedHelpers.callMethod(nc, "getTransportInfo") } catch (_: Throwable) { null }
-    } ?: return
+    } ?: return nc
 
     val isWifiInfo = transportInfo.javaClass.name.contains("WifiInfo") ||
             LocationHooker.hasTypeByName(transportInfo.javaClass, "android.net.wifi.WifiInfo")
 
-    if (!isWifiInfo) return
+    if (!isWifiInfo) return nc
 
+    val mockWifi = config.optBoolean("mock_wifi", true)
     val wifiObj = config.optJSONObject("wifi_json")
-    val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
+    val isConnected = mockWifi && (wifiObj?.optBoolean("isConnected", false) ?: false)
     val connectedWifi = if (isConnected) wifiObj!!.optJSONObject("connectedWifi") else null
 
     val ssidVal: String
@@ -700,7 +760,16 @@ private fun LocationHooker.sanitizeSingleNetworkCapabilities(
     val levelVal: Int
     val networkIdVal: Int
 
-    if (isConnected && connectedWifi != null) {
+    if (!mockWifi) {
+        // 与 getConnectionInfo 保持完全一致：mock_wifi 关闭时抹去真实 SSID/BSSID，不再虚构另一份假连接
+        ssidVal = "<unknown ssid>"
+        bssidVal = "02:00:00:00:00:00"
+        freqVal = 0
+        macAddressVal = "02:00:00:00:00:00"
+        linkSpeedVal = -1
+        levelVal = -127
+        networkIdVal = -1
+    } else if (isConnected && connectedWifi != null) {
         val rawSsid = connectedWifi.optString("ssid", "")
         ssidVal = if (rawSsid.isEmpty() || rawSsid == "<unknown ssid>") "HOME_WIFI" else rawSsid
         bssidVal = connectedWifi.optString("bssid", "02:00:00:00:00:00")
@@ -714,11 +783,7 @@ private fun LocationHooker.sanitizeSingleNetworkCapabilities(
         val lng = config.optDouble("lng", 0.0)
         val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
         val random = Random(seed)
-        bssidVal = String.format(
-            "02:%02x:%02x:%02x:%02x:%02x",
-            random.nextInt(256), random.nextInt(256),
-            random.nextInt(256), random.nextInt(256), random.nextInt(256)
-        )
+        bssidVal = generateDeterministicValidBssid(random)
         ssidVal = "WIFI_${random.nextInt(9000) + 1000}"
         freqVal = if (random.nextBoolean()) 2412 else 5180
         macAddressVal = bssidVal
@@ -779,10 +844,17 @@ private fun LocationHooker.sanitizeSingleNetworkCapabilities(
         copy
     }
 
+    // 优先复制一份 NetworkCapabilities 再改写 mTransportInfo，避免污染 ConnectivityService 内部共享实例
+    val targetNc = try {
+        XposedHelpers.newInstance(nc.javaClass, nc)
+    } catch (_: Throwable) {
+        nc
+    }
     try {
-        XposedHelpers.setObjectField(nc, "mTransportInfo", targetWifiInfo)
-        logWifi("[SysWifi] Sanitized ConnectivityService NetworkCapabilities.mTransportInfo for ${explicitPkg ?: "caller"} (SSID=$ssidVal, BSSID=$bssidVal)")
+        XposedHelpers.setObjectField(targetNc, "mTransportInfo", targetWifiInfo)
+        logWifi("[SysWifi] Sanitized ConnectivityService NetworkCapabilities.mTransportInfo for ${explicitPkg ?: "caller"} (SSID=$ssidVal, BSSID=$bssidVal, mockWifi=$mockWifi)")
     } catch (e: Throwable) {
         logWifi("[SysWifi] Set mTransportInfo on NetworkCapabilities failed: $e")
     }
+    return targetNc
 }

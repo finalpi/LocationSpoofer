@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 class ConfigManager(private val context: Context, private val rootManager: RootManager) {
 
@@ -27,16 +28,24 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
     // 不随 lat/lng/active 这类瞬时状态一起在调用方逐层透传，这里每次发布时直接读取最新值即可。
     private val settingsManager = SettingsManager(context)
 
-    private var lastGeocodedLat = -999.0
-    private var lastGeocodedLng = -999.0
-    private var cachedProvince = ""
-    private var cachedCity = ""
-    private var cachedDistrict = ""
-    private var cachedStreet = ""
-    private var cachedStreetNum = ""
-    private var cachedAddressText = ""
-    private var cachedCountry = ""
-    private var cachedPoiName = ""
+    private data class GeocodeSnapshot(
+        val lat: Double = -999.0,
+        val lng: Double = -999.0,
+        val province: String = "",
+        val city: String = "",
+        val district: String = "",
+        val street: String = "",
+        val streetNum: String = "",
+        val address: String = "",
+        val country: String = "",
+        val poiName: String = ""
+    )
+
+    private val geocodeLock = Any()
+    @Volatile
+    private var geocodeCache = GeocodeSnapshot()
+    private val mutationSeq = AtomicLong(0L)
+    private var latestCommittedSeq = 0L
 
     suspend fun saveConfig(
         lat: Double,
@@ -63,6 +72,7 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         stepCadenceSpm: Int = 165,
         isAutoCadence: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
+        val seq = mutationSeq.incrementAndGet()
         val routeArray = JSONArray()
         routePoints.forEach { p ->
             val obj = JSONObject()
@@ -100,7 +110,7 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
             put("route_distance_offset", SpoofingState.routeDistanceOffset)
             putPersistentSettings(this)
         }
-        write(json)
+        write(json, seq)
     }
 
     private val _writeFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -118,24 +128,26 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         // 读取、修改、写入整体放在锁内：并发的局部更新若各自基于同一份旧配置修改，后写的会冲掉先写的改动
         writeMutex.withLock {
             val base = lastJson ?: return@withLock false
+            val seq = mutationSeq.incrementAndGet()
             val json = JSONObject(base.toString())
             mutate(json)
             putPersistentSettings(json)
+            latestCommittedSeq = maxOf(latestCommittedSeq, seq)
             writeLocked(json)
         }
     }
 
     /** 写入坐标及其派生字段（WGS-84 / BD-09 坐标、逆地理编码地址）；移动超过 500 米才重新逆地理编码。需在 IO 线程调用 */
     fun putPosition(json: JSONObject, lat: Double, lng: Double) {
-        refreshGeocodeIfMoved(lat, lng)
-        json.put("province", cachedProvince)
-        json.put("city", cachedCity)
-        json.put("district", cachedDistrict)
-        json.put("street", cachedStreet)
-        json.put("streetNum", cachedStreetNum)
-        json.put("address", cachedAddressText)
-        json.put("country", cachedCountry)
-        json.put("poiName", cachedPoiName)
+        val geo = refreshGeocodeIfMoved(lat, lng)
+        json.put("province", geo.province)
+        json.put("city", geo.city)
+        json.put("district", geo.district)
+        json.put("street", geo.street)
+        json.put("streetNum", geo.streetNum)
+        json.put("address", geo.address)
+        json.put("country", geo.country)
+        json.put("poiName", geo.poiName)
 
         val wgs = CoordinateUtils.gcj02ToWgs84(lat, lng)
         val bd = CoordinateUtils.gcj02ToBd09(lat, lng)
@@ -178,16 +190,17 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         json.put("altitude_variation_m", settingsManager.altitudeVariationM)
     }
 
-    private fun refreshGeocodeIfMoved(lat: Double, lng: Double) {
+    private fun refreshGeocodeIfMoved(lat: Double, lng: Double): GeocodeSnapshot {
+        val current = geocodeCache
         val dist = FloatArray(1)
-        if (lastGeocodedLat != -999.0) {
-            android.location.Location.distanceBetween(lastGeocodedLat, lastGeocodedLng, lat, lng, dist)
+        if (current.lat != -999.0) {
+            android.location.Location.distanceBetween(current.lat, current.lng, lat, lng, dist)
         }
-        if (lastGeocodedLat != -999.0 && dist[0] <= 500f) return
-        lastGeocodedLat = lat
-        lastGeocodedLng = lng
+        if (current.lat != -999.0 && dist[0] <= 500f) return current
+
+        var updated = current.copy(lat = lat, lng = lng)
         try {
-            val geocoder = android.location.Geocoder(context, java.util.Locale.CHINA)
+            val geocoder = android.location.Geocoder(context, java.util.Locale.getDefault())
             // lat/lng 是 GCJ-02，而 Geocoder 按 Android 规范接收 WGS-84；直接传 GCJ-02 会被后端再加密一次，
             // 偏出数百米、反查到错误的街道（issue #62：广州塔 → 赏湖街）
             val wgs = CoordinateUtils.gcj02ToWgs84(lat, lng)
@@ -196,18 +209,26 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
             val addresses = geocoder.getFromLocation(wgs.lat, wgs.lng, 1)
             if (!addresses.isNullOrEmpty()) {
                 val addr = addresses[0]
-                cachedProvince = addr.adminArea ?: ""
-                cachedCity = addr.locality ?: addr.subAdminArea ?: ""
-                cachedDistrict = addr.subLocality ?: ""
-                cachedStreet = addr.thoroughfare ?: ""
-                cachedStreetNum = addr.subThoroughfare ?: ""
-                cachedAddressText = addr.getAddressLine(0) ?: ""
-                cachedCountry = addr.countryName ?: "中国"
-                cachedPoiName = addr.featureName ?: ""
+                updated = GeocodeSnapshot(
+                    lat = lat,
+                    lng = lng,
+                    province = addr.adminArea ?: "",
+                    city = addr.locality ?: addr.subAdminArea ?: "",
+                    district = addr.subLocality ?: "",
+                    street = addr.thoroughfare ?: "",
+                    streetNum = addr.subThoroughfare ?: "",
+                    address = addr.getAddressLine(0) ?: "",
+                    country = addr.countryName ?: "",
+                    poiName = addr.featureName ?: ""
+                )
             }
         } catch (e: Exception) {
             // 逆地理编码失败时静默降级
         }
+        synchronized(geocodeLock) {
+            geocodeCache = updated
+        }
+        return updated
     }
 
     private val writeMutex = Mutex()
@@ -246,7 +267,12 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         }
     }
 
-    private suspend fun write(json: JSONObject): Boolean = writeMutex.withLock { writeLocked(json) }
+    private suspend fun write(json: JSONObject, seq: Long): Boolean = writeMutex.withLock {
+        // 如果耗时逆地理编码期间已有更新的 patchConfig / stop / saveConfig 提交，丢弃过时快照避免回滚最新状态
+        if (seq < latestCommittedSeq) return@withLock true
+        latestCommittedSeq = seq
+        writeLocked(json)
+    }
 
     private fun writeLocked(json: JSONObject): Boolean {
         // Remember the desired state even if a stop/pause happens while the service is disconnected.

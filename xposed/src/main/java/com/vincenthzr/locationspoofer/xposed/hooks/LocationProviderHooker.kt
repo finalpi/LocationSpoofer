@@ -41,7 +41,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                 var result = chain.proceed(chain.args.toTypedArray())
 
                 val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) {
+                if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != "com.vincenthzr.locationspoofer") {
                     @Suppress("UNCHECKED_CAST")
                     val list = result as? MutableList<String> ?: return@hookMethod result
                     val cleaned = list.filterNot {
@@ -62,7 +62,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                 var result = chain.proceed(chain.args.toTypedArray())
 
                 val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) {
+                if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != "com.vincenthzr.locationspoofer") {
                     @Suppress("UNCHECKED_CAST")
                     val list = result as? MutableList<String> ?: return@hookMethod result
                     val cleaned = list.filterNot {
@@ -443,22 +443,6 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != "com.vincenthzr.locationspoofer") {
                     return@hookAllMethods true
-                }
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-            }
-
-            XposedHelpers.hookAllMethods(lmClazz, "getAllProviders") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != "com.vincenthzr.locationspoofer") {
-                    return@hookAllMethods listOf("gps", "network", "passive")
-                }
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-            }
-
-            XposedHelpers.hookAllMethods(lmClazz, "getProviders") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != "com.vincenthzr.locationspoofer") {
-                    return@hookAllMethods listOf("gps", "network", "passive")
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }

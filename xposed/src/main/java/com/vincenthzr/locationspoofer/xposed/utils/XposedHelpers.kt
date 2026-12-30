@@ -129,47 +129,95 @@ object XposedHelpers {
         field.setLong(obj, value)
     }
 
-    fun callMethod(obj: Any, methodName: String, vararg args: Any?): Any? {
-        val key = "${obj.javaClass.name}#$methodName#${args.size}"
-        val cachedMethod = methodCache[key]
-        if (cachedMethod != null) {
-            return cachedMethod.invoke(obj, *args)
+    private fun argTypesKey(args: Array<out Any?>): String {
+        if (args.isEmpty()) return ""
+        return args.joinToString(",") { it?.javaClass?.name ?: "null" }
+    }
+
+    private fun primitiveToWrapper(clazz: Class<*>): Class<*> = when (clazz) {
+        Boolean::class.javaPrimitiveType -> java.lang.Boolean::class.java
+        Byte::class.javaPrimitiveType -> java.lang.Byte::class.java
+        Char::class.javaPrimitiveType -> java.lang.Character::class.java
+        Short::class.javaPrimitiveType -> java.lang.Short::class.java
+        Int::class.javaPrimitiveType -> java.lang.Integer::class.java
+        Long::class.javaPrimitiveType -> java.lang.Long::class.java
+        Float::class.javaPrimitiveType -> java.lang.Float::class.java
+        Double::class.javaPrimitiveType -> java.lang.Double::class.java
+        else -> clazz
+    }
+
+    private fun matchScore(paramTypes: Array<Class<*>>, args: Array<out Any?>): Int {
+        if (paramTypes.size != args.size) return -1
+        var score = 0
+        for (i in paramTypes.indices) {
+            val paramType = paramTypes[i]
+            val arg = args[i]
+            if (arg == null) {
+                if (paramType.isPrimitive) return -1
+                score += 1
+            } else {
+                val argClass = arg.javaClass
+                val expected = if (paramType.isPrimitive) primitiveToWrapper(paramType) else paramType
+                score += when {
+                    expected == argClass -> 3
+                    expected.isAssignableFrom(argClass) -> 2
+                    else -> return -1
+                }
+            }
         }
-        var clazz: Class<*>? = obj.javaClass
+        return score
+    }
+
+    private fun findBestMethod(
+        startClass: Class<*>,
+        methodName: String,
+        args: Array<out Any?>,
+        requireStatic: Boolean
+    ): Method? {
+        var best: Method? = null
+        var bestScore = -1
+        var fallbackByCount: Method? = null
+        var clazz: Class<*>? = startClass
         while (clazz != null) {
             for (m in clazz.declaredMethods) {
-                if (m.name == methodName && m.parameterCount == args.size) {
-                    m.isAccessible = true
-                    methodCache[key] = m
-                    return m.invoke(obj, *args)
+                if (m.name != methodName || m.parameterCount != args.size) continue
+                if (requireStatic && !Modifier.isStatic(m.modifiers)) continue
+                if (fallbackByCount == null) fallbackByCount = m
+                val score = matchScore(m.parameterTypes, args)
+                if (score > bestScore) {
+                    bestScore = score
+                    best = m
                 }
             }
             clazz = clazz.superclass
         }
-        throw NoSuchMethodException(methodName)
+        return best ?: fallbackByCount
+    }
+
+    fun callMethod(obj: Any, methodName: String, vararg args: Any?): Any? {
+        val key = "${obj.javaClass.name}#$methodName#${args.size}#${argTypesKey(args)}"
+        val cachedMethod = methodCache[key]
+        if (cachedMethod != null) {
+            return cachedMethod.invoke(obj, *args)
+        }
+        val best = findBestMethod(obj.javaClass, methodName, args, requireStatic = false)
+            ?: throw NoSuchMethodException(methodName)
+        best.isAccessible = true
+        methodCache[key] = best
+        return best.invoke(obj, *args)
     }
 
     fun callStaticMethod(clazz: Class<*>, methodName: String, vararg args: Any?): Any? {
-        val key = "${clazz.name}#$methodName#${args.size}#static"
+        val key = "${clazz.name}#$methodName#${args.size}#static#${argTypesKey(args)}"
         val cachedMethod = methodCache[key]
         if (cachedMethod != null) {
             return cachedMethod.invoke(null, *args)
         }
-        var c: Class<*>? = clazz
-        while (c != null) {
-            for (m in c.declaredMethods) {
-                if (m.name == methodName && m.parameterCount == args.size && Modifier.isStatic(
-                        m.modifiers
-                    )
-                ) {
-                    m.isAccessible = true
-                    methodCache[key] = m
-                    return m.invoke(null, *args)
-                }
-            }
-            c = c.superclass
-        }
-        throw NoSuchMethodException(methodName)
+        val best = findBestMethod(clazz, methodName, args, requireStatic = true)
+            ?: throw NoSuchMethodException(methodName)
+        best.isAccessible = true
+        methodCache[key] = best
+        return best.invoke(null, *args)
     }
 
     fun findMethodExact(
@@ -191,13 +239,22 @@ object XposedHelpers {
     }
 
     fun newInstance(clazz: Class<*>, vararg args: Any?): Any {
+        var best: Constructor<*>? = null
+        var bestScore = -1
+        var fallbackByCount: Constructor<*>? = null
         for (c in clazz.declaredConstructors) {
-            if (c.parameterCount == args.size) {
-                c.isAccessible = true
-                return c.newInstance(*args)
+            if (c.parameterCount != args.size) continue
+            if (fallbackByCount == null) fallbackByCount = c
+            val score = matchScore(c.parameterTypes, args)
+            if (score > bestScore) {
+                bestScore = score
+                best = c
             }
         }
-        throw NoSuchMethodException("Constructor for " + clazz.name + " not found")
+        val ctor = best ?: fallbackByCount
+            ?: throw NoSuchMethodException("Constructor for " + clazz.name + " not found")
+        ctor.isAccessible = true
+        return ctor.newInstance(*args)
     }
 
 

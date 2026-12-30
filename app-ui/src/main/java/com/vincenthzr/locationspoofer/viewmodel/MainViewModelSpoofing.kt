@@ -36,10 +36,6 @@ internal fun MainViewModel.startSpoofing() {
         return
     }
 
-    settingsRepository.isSpoofingActive = true
-    settingsRepository.lastSpoofedLat = lat.toString()
-    settingsRepository.lastSpoofedLng = lng.toString()
-
     viewModelScope.launch {
         _uiState.update { it.copy(isSavingConfig = true) }
 
@@ -67,6 +63,9 @@ internal fun MainViewModel.startSpoofing() {
             updatedState.mockBluetooth && updatedState.canMockBluetooth,
             updatedState.enableJitter
         )
+        settingsRepository.isSpoofingActive = true
+        settingsRepository.lastSpoofedLat = lat.toString()
+        settingsRepository.lastSpoofedLng = lng.toString()
         motionController.onStaticStarted(lat, lng)
 
         // 稍作等待，确保 root shell 完全同步到磁盘

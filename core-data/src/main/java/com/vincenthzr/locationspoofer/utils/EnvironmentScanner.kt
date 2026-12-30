@@ -296,17 +296,23 @@ class EnvironmentScanner(private val context: Context) {
 
         try {
             suspendCancellableCoroutine<Unit> { cont ->
-                val resultsList = mutableListOf<ScanResult>()
+                // ScanCallback 在主线程/Binder 线程回调，而 2 秒后的收敛逻辑在 IO 协程执行，
+                // 必须使用线程安全的 ConcurrentHashMap 按 MAC 直接去重，避免 ConcurrentModificationException。
+                val resultsByAddress = java.util.concurrent.ConcurrentHashMap<String, ScanResult>()
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult?) {
-                        if (result != null) {
-                            resultsList.add(result)
+                        val addr = result?.device?.address
+                        if (result != null && !addr.isNullOrEmpty()) {
+                            resultsByAddress[addr] = result
                         }
                     }
 
                     override fun onBatchScanResults(results: MutableList<ScanResult>?) {
-                        if (results != null) {
-                            resultsList.addAll(results)
+                        results?.forEach { result ->
+                            val addr = result.device?.address
+                            if (!addr.isNullOrEmpty()) {
+                                resultsByAddress[addr] = result
+                            }
                         }
                     }
 
@@ -325,9 +331,8 @@ class EnvironmentScanner(private val context: Context) {
                     } catch (e: Exception) {
                     }
 
-                    // 去重并转换为 JSON
-                    val deduped = resultsList.distinctBy { it.device.address }
-                    deduped.forEach { res ->
+                    val snapshot = resultsByAddress.values.toList()
+                    snapshot.forEach { res ->
                         val obj = JSONObject()
                         obj.put("address", res.device.address)
                         obj.put("name", res.device.name ?: "")

@@ -32,6 +32,9 @@ import java.util.Timer
 import java.util.TimerTask
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 private fun sysLog(msg: String) = XposedBridge.log(msg)
 
@@ -57,6 +60,18 @@ private data class BleScannerRegistration(
 )
 
 private val activeBleScanners = ConcurrentHashMap<IBinder, BleScannerRegistration>()
+private val bleDelayedSchedulerLock = Any()
+@Volatile
+private var bleDelayedScheduler: ScheduledExecutorService? = null
+
+private fun getBleDelayedScheduler(): ScheduledExecutorService {
+    bleDelayedScheduler?.let { if (!it.isShutdown) return it }
+    return synchronized(bleDelayedSchedulerLock) {
+        bleDelayedScheduler?.takeIf { !it.isShutdown } ?: Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "LocationSpoofer-SysBleDelayed").apply { isDaemon = true }
+        }.also { bleDelayedScheduler = it }
+    }
+}
 
 @Volatile
 private var isBleTimerStarted = false
@@ -71,6 +86,10 @@ internal fun saveSystemBleReloadState(): Array<Any> = activeBleScanners.mapNotNu
 internal fun clearSystemBleReloadState() {
     isBleTimerStarted = false
     activeBleScanners.clear()
+    synchronized(bleDelayedSchedulerLock) {
+        bleDelayedScheduler?.shutdownNow()
+        bleDelayedScheduler = null
+    }
 }
 
 internal fun LocationHooker.restoreSystemBleReloadState(value: Any?) {
@@ -132,8 +151,46 @@ internal fun LocationHooker.hookSystemBluetoothService(classLoader: ClassLoader)
     hookScannerEntry(scanServiceClass, "registerScanner", classLoader, dispatchDelayMs = null)
     hookScannerEntry(scanServiceClass, "startScan", classLoader, dispatchDelayMs = 0L, register = false)
     hookScannerEntry(scanServiceClass, "registerAndStartScan", classLoader, dispatchDelayMs = 500L)
+    hookScannerStopEntries(scanServiceClass)
 
     isBluetoothServiceHooked = true
+}
+
+/** 拦截 stopScan / unregisterScanner，应用停止扫描时及时清理活跃扫描表，避免后台持续推送 */
+private fun LocationHooker.hookScannerStopEntries(serviceClass: Class<*>) {
+    val stopMethods = arrayOf("stopScan", "unregisterScanner")
+    for (methodName in stopMethods) {
+        try {
+            XposedHelpers.hookAllMethods(serviceClass, methodName) { chain, _ ->
+                try {
+                    val callback = chain.args.firstOrNull { arg ->
+                        arg != null && (LocationHooker.hasTypeByName(arg.javaClass, "android.bluetooth.le.IScannerCallback") ||
+                            arg.javaClass.name.contains("IScannerCallback"))
+                    }
+                    val binder = (callback as? IInterface)?.asBinder() ?: (callback as? IBinder)
+                    if (binder != null) {
+                        activeBleScanners.remove(binder)
+                    } else {
+                        // stopScan(int scannerId, AttributionSource) 场景下按调用方包名移除对应扫描者
+                        val config = readConfig()
+                        val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
+                        val callingPkgs = if (explicitPkg != null) {
+                            setOf(explicitPkg.substringBefore(":"))
+                        } else if (config != null) {
+                            SystemHookUtils.resolveCallingPackages(chain.thisObject)
+                                .mapTo(mutableSetOf()) { it.substringBefore(":") }
+                        } else emptySet()
+                        if (callingPkgs.isNotEmpty()) {
+                            activeBleScanners.entries.removeIf { entry ->
+                                callingPkgs.contains(entry.value.packageName.substringBefore(":"))
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
+        } catch (_: Throwable) {}
+    }
 }
 
 /**
@@ -161,17 +218,14 @@ private fun LocationHooker.hookScannerEntry(
                         if (dispatchDelayMs == 0L) {
                             dispatchFakeBeaconsToActiveScanners(config, classLoader)
                         } else {
-                            val delayed = ownReloadTimer(Timer("LocationSpoofer-SysBleFirst", true))
-                            delayed.schedule(object : TimerTask() {
-                                override fun run() {
+                            runCatching {
+                                getBleDelayedScheduler().schedule({
                                     try {
-                                        dispatchFakeBeaconsToActiveScanners(readConfig() ?: return, classLoader)
-                                    } catch (_: Throwable) {} finally {
-                                        delayed.cancel()
-                                        releaseReloadTimer(delayed)
-                                    }
-                                }
-                            }, dispatchDelayMs)
+                                        if (retiringGeneration) return@schedule
+                                        dispatchFakeBeaconsToActiveScanners(readConfig() ?: return@schedule, classLoader)
+                                    } catch (_: Throwable) {}
+                                }, dispatchDelayMs, TimeUnit.MILLISECONDS)
+                            }
                         }
                     }
                 }
