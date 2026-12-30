@@ -25,13 +25,6 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
-        private val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
-            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE location_records ADD COLUMN placeName TEXT NOT NULL DEFAULT ''")
-                db.execSQL("ALTER TABLE location_records ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
-            }
-        }
-
         private val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE location_records ADD COLUMN selectedWifiBssid TEXT")
@@ -55,6 +48,9 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATIONS = arrayOf(MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+        internal val DESTRUCTIVE_FALLBACK_VERSIONS = intArrayOf(1, 2, 3, 4, 5)
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -62,9 +58,10 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "environment_database"
                 )
-                    .addMigrations(MIGRATION_3_4, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
-                    // 仅对早期缺失迁移脚本的旧版本（v1/v2/v4/v5）允许破坏性重建，防止未来升级意外清空用户采集库
-                    .fallbackToDestructiveMigrationFrom(1, 2, 4, 5)
+                    .addMigrations(*MIGRATIONS)
+                    // 仅对早期缺乏连续迁移链的旧版本（v1..v5）允许破坏性重建；
+                    // 不能与 addMigrations 中的 start/end 版本（6..9）重叠，否则 Room 会在 build() 时直接抛 IllegalArgumentException。
+                    .fallbackToDestructiveMigrationFrom(*DESTRUCTIVE_FALLBACK_VERSIONS)
                     .build()
                 INSTANCE = instance
                 instance
