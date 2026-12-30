@@ -148,12 +148,27 @@ jobs:
           java-version: '17' # Gradle 需要 Java 17 进行编译
           cache: 'gradle'
 
+      - name: Run Unit Tests
+        if: steps.check_version.outputs.changed == 'true'
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon \
+            :core-geo:test \
+            :core-data:testScopedDebugUnitTest \
+            :xposed:testScopedDebugUnitTest \
+            :xposed:testGlobalDebugUnitTest \
+            :app-ui:testScopedDebugUnitTest
+
       - name: Decode Keystore
         if: steps.check_version.outputs.changed == 'true'
         env:
           ENCODED_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo $ENCODED_KEYSTORE | base64 -d > $RUNNER_TEMP/keystore.jks
+          if [ -z "$ENCODED_KEYSTORE" ]; then
+            echo "错误：未配置 KEYSTORE_BASE64 Secret，无法签名发布 APK。"
+            exit 1
+          fi
+          echo "$ENCODED_KEYSTORE" | base64 -d > "$RUNNER_TEMP/keystore.jks"
 
       - name: Build Release APK
         if: steps.check_version.outputs.changed == 'true'

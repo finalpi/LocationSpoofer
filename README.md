@@ -51,12 +51,12 @@
         │                            │                            │
         ▼                            ▼                            ▼
   【空间定位与物理仿真】       【无线电与传感器模拟】         【反检测套件】
-  • 三地图引擎自由切换         • Wi-Fi 扫描与连接态伪装       • Xposed 堆栈调用帧清洗
-  • WGS-84/GCJ-02/BD-09 自适应 • 2G-5G NR 蜂窝基站小区模拟   • ClassLoader 探测隔离
-  • Ornstein-Uhlenbeck 抖动    • BLE 蓝牙信标扫描过滤         • isFromMockProvider 抹除
-  • 步态横向摇摆与高斯噪声     • WiGLE / OpenCellID 云端导入  • AppOps OP_MOCK_LOCATION 隐藏
-  • 真实路网拟合与红绿灯停候   • 空间反距离加权 (IDW) 插值    • Settings.Secure 开关覆写
-  • 悬浮窗遥控阻尼摇杆         • 步频与计步传感器联动         • MultiDex 动态 Class 拦截
+  • 三地图引擎自由切换         • Wi-Fi 扫描与连接态伪装       • isFromMockProvider 抹除
+  • WGS-84/GCJ-02/BD-09 自适应 • 2G-5G NR 蜂窝基站小区模拟   • AppOps OP_MOCK_LOCATION 隐藏
+  • Ornstein-Uhlenbeck 抖动    • BLE 蓝牙信标扫描过滤         • Settings.Secure 开关覆写
+  • 步态横向摇摆与高斯噪声     • WiGLE / OpenCellID 云端导入  • 定位/蓝牙权限与硬件特性自检兼容
+  • 真实路网拟合与红绿灯停候   • 空间反距离加权 (IDW) 插值    • 原始 GNSS 伪距与导航电文按目标屏蔽
+  • 悬浮窗遥控阻尼摇杆         • 步频与计步传感器联动         • MultiDex Application 阶段动态挂载
 ```
 
 ### 1. 多地图引擎与坐标系适配
@@ -86,15 +86,14 @@
 * **高度（Altitude）与精度（Accuracy）慢漂移**：精度值与海拔高度动态波动，模拟大气对流层延迟与卫星几何分布的自然变化。
 
 ### 3. 反检测与 MultiDex 支持
-* **调用栈深度清洗（Stack Traces Scrubbing）**：拦截 `Throwable.getStackTrace` 和 `Thread.getStackTrace`，自动过滤移除包含 `de.robv.android.xposed`、`io.github.libxposed`、`org.lsposed` 等特征调用帧，阻止反作弊 SDK 在异常堆栈回溯中嗅探 Hook 框架。
-* **类加载器探测隔离**：拦截 `Class.forName` 和 `ClassLoader.loadClass`，对 Xposed 特征类名的探测统一返回 `ClassNotFoundException`。
-* **MultiDex 动态感知**：拦截 `ClassLoader.loadClass` 动态捕获并安装次级 Dex（如 `classes16.dex`）中的定位组件，配合 `/proc/self/cmdline` 锁定宿主进程主包名，避免内嵌 WebView 或插件改变全局上下文。
+* **ART 安全的低侵入反检测**：为避免在 Android 14–16 ART 运行时引发类加载器锁死锁或 ANR，不 Hook `ClassLoader.loadClass` / `Class.forName` / `Throwable.getStackTrace`，而是聚焦系统服务与公开 API 层级精准拦截。
+* **MultiDex 动态挂载**：通过 Hook `Application.attachBaseContext` 与 `Application.onCreate` 获取完整 App `ClassLoader` 后动态挂载第三方地图 SDK（如高德、百度、腾讯、GMS），配合 `/proc/self/cmdline` 锁定宿主进程主包名，避免内嵌 WebView 重复叠挂。
 * **Mock 属性彻底抹除**：
   * `Location.isFromMockProvider()` 和 `Location.isMock()` 永久覆写为 `false`；
   * 反射将 `Location` 内部字段 `mMock` 和 `mIsFromMockProvider` 重写为 `false`，并移除 Extra Bundle 中的 `mockLocation` 标记；
   * 拦截 `AppOpsManager` 的 `OP_MOCK_LOCATION (58)` 权限查询，返回 `MODE_IGNORED (1)`；
-  * 拦截 `Settings.Secure` 中 `mock_location` 及 `allow_mock_location` 的读取，返回 `0`；
-  * 隐藏 `LocationManager` 中的虚拟 Test Provider，将其统一伪装为系统原生 `gps` 提供者。
+  * 拦截 `Settings.Secure` 中 `mock_location` 的读取，返回 `0`；
+  * 隐藏 `LocationManager` 中的虚拟 Test Provider，并按目标应用屏蔽原始 GNSS 伪距与导航电文回调以防泄露真实星历。
 
 ### 4. Wi-Fi、基站与蓝牙环境模拟
 * **实地扫街扫描器（EnvironmentScanner）**：后台自动扫描物理世界中的 Wi-Fi 接入点（SSID/BSSID/RSSI/频率/信道/Wi-Fi标准）、基站小区信息（GSM, WCDMA, CDMA, LTE, 5G NR 及 dbm 信号强度）以及附近 BLE 蓝牙信标。

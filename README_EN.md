@@ -50,12 +50,12 @@ Powered by **KernelSU / APatch / Magisk** for root privileges and **LSPosed (lib
         │                            │                            │
         ▼                            ▼                            ▼
   【Spatial & Physics】        【Radio & Sensors】            【Anti-Detection】
-  • Triple Map Engine          • Wi-Fi Scan & Connection      • Xposed Stack Frame Scrubbing
-  • WGS-84/GCJ-02/BD-09 Auto   • 2G-5G NR Cell Towers         • ClassLoader Isolation
-  • Ornstein-Uhlenbeck Jitter  • BLE Beacons Filtering        • isFromMockProvider Erased
-  • Gait Noise & Drift         • WiGLE / OpenCellID Import    • AppOps OP_MOCK_LOCATION Masked
-  • Real Road Snapping         • Spatial IDW Interpolation    • Settings.Secure Key Override
-  • Floating Joystick          • Step Counter Sensor Linkage  • MultiDex Dynamic DEX Hooking
+  • Triple Map Engine          • Wi-Fi Scan & Connection      • isFromMockProvider Erased
+  • WGS-84/GCJ-02/BD-09 Auto   • 2G-5G NR Cell Towers         • AppOps OP_MOCK_LOCATION Masked
+  • Ornstein-Uhlenbeck Jitter  • BLE Beacons Filtering        • Settings.Secure Key Override
+  • Gait Noise & Drift         • WiGLE / OpenCellID Import    • Permission & Hardware Self-Check
+  • Real Road Snapping         • Spatial IDW Interpolation    • Raw GNSS Measurements Masked
+  • Floating Joystick          • Step Counter Sensor Linkage  • MultiDex Application Lifecycle Hook
 ```
 
 ### 1. Multi-Map Engines & Coordinate Adaptation
@@ -85,15 +85,14 @@ Real GPS receivers naturally output coordinates with Gaussian white noise caused
 * **Altitude & Accuracy (GDOP) Drift**: Horizontal accuracy and altitude fluctuate dynamically to simulate changing satellite geometries and tropospheric delays.
 
 ### 3. Anti-Detection & MultiDex Hooking
-* **Deep Stack Trace Scrubbing**: Dynamically filters `Throwable.getStackTrace` and `Thread.getStackTrace` to expunge calling frames matching `de.robv.android.xposed`, `io.github.libxposed`, `org.lsposed`, preventing anti-cheat SDKs from discovering hook frameworks in exception traces.
-* **ClassLoader Isolation**: Hooks `Class.forName` and `ClassLoader.loadClass` to return `ClassNotFoundException` upon probing for known Xposed classes.
-* **MultiDex Dynamic Awareness**: Intercepts `ClassLoader.loadClass` to dynamically detect and install hooks for positioning components loaded from secondary Dex files (e.g., `classes16.dex`), locked to the process host package name via `/proc/self/cmdline` to prevent in-app WebViews or plugins from corrupting the state.
+* **ART-Safe Low-Intrusion Anti-Detection**: Avoids hooking `ClassLoader.loadClass`, `Class.forName`, and `Throwable.getStackTrace` to prevent classloader lock deadlocks and ANRs on Android 14–16 ART, focusing instead on system services and public API checkpoints.
+* **MultiDex Lifecycle Awareness**: Hooks `Application.attachBaseContext` and `Application.onCreate` to attach third-party map SDK hooks (AMap, Baidu, Tencent, GMS) with the resolved app `ClassLoader`, locked to the host package name via `/proc/self/cmdline` to avoid duplicate WebView hook chains.
 * **Mock Flag Eraser**:
   * Forces `Location.isFromMockProvider()` and `Location.isMock()` to permanently return `false`;
   * Reflectively overwrites private fields `mMock` and `mIsFromMockProvider` inside `Location` instances to `false` and scrubs `mockLocation` flags from Extra Bundles;
   * Intercepts `AppOpsManager`'s `OP_MOCK_LOCATION (58)` checks to return `MODE_IGNORED (1)`;
-  * Intercepts `Settings.Secure` queries for `mock_location` and `allow_mock_location` to return `0`;
-  * Replaces test/mock providers in `LocationManager` and presents them as native `gps` signals.
+  * Intercepts `Settings.Secure` queries for `mock_location` to return `0`;
+  * Hides test/mock providers in `LocationManager` and selectively suppresses raw GNSS measurements and navigation messages for target apps.
 
 ### 4. Wi-Fi, Cell Tower & Bluetooth Simulation
 * **On-Site Environment Scanner**: Background sweep utility scans and logs physical Wi-Fi APs (SSID/BSSID/RSSI/frequency/channel/standard), Cell Towers (GSM, WCDMA, CDMA, LTE, 5G NR configurations with MCC/MNC/LAC/CID/TAC/PCI/NCI and dBm signals), and BLE Bluetooth beacons.

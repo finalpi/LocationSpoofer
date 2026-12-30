@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import java.util.concurrent.TimeUnit
 
 data class UpdateUiState(
     val isLoading: Boolean = false,
@@ -34,23 +35,27 @@ class UpdateViewModel(private val context: Context) : ViewModel() {
     val uiState: StateFlow<UpdateUiState> = _uiState.asStateFlow()
 
     private val updateManager = UpdateManager(context)
-    private val okHttpClient = OkHttpClient()
+    private val okHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
 
     fun fetchReleases() {
         _uiState.update { it.copy(isLoading = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val request = Request.Builder()
-                    .url("https://api.github.com/repos/HuangZhuoRui/LocationSpoofer/releases")
+                    .url("https://api.github.com/repos/finalpi/LocationSpoofer/releases")
                     .header("Accept", "application/vnd.github.v3+json")
                     .build()
 
-                val response = okHttpClient.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    throw Exception("Failed to fetch updates: ${response.code}")
+                val jsonStr = okHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw Exception("Failed to fetch updates: ${response.code}")
+                    }
+                    response.body?.string() ?: "[]"
                 }
-
-                val jsonStr = response.body?.string() ?: "[]"
                 val jsonArray = JSONArray(jsonStr)
                 val releaseList = mutableListOf<GithubRelease>()
 
